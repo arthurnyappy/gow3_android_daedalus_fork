@@ -1,0 +1,130 @@
+name: GoW3 3.0.0 + fixes (Arthur)
+
+# Builds the renderer (libgow3gpu.so) from this branch, swaps it into the official 3.0.0 APK
+# and signs the result with this fork's own key. Fixes: exit 23 "dcb copy buffer out of
+# reserved space" and the shader warm-up std::bad_alloc crash (exit 139).
+#
+# Base APK: a release in this fork tagged `base-3.0.0` with the official 3.0.0 APK attached,
+# or a direct download URL given when starting the run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_apk_url:
+        description: 'Direct URL of the official 3.0.0 APK (empty = release base-3.0.0 of this fork)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arthur-fix-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      GOW3_JOBS: '4'
+      NDK_VERSION: '29.0.14206865'
+      BUILD_TOOLS: '36.0.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Get the official 3.0.0 APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_URL: ${{ inputs.base_apk_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p out/base
+          if [ -n "$BASE_URL" ]; then
+            curl -fL --retry 3 -o out/base/base.apk "$BASE_URL"
+          else
+            gh release download base-3.0.0 --repo "$GITHUB_REPOSITORY" --pattern '*.apk' --dir out/base
+            mv out/base/*.apk out/base/base.apk
+          fi
+          python3 -c "import zipfile,sys; z=zipfile.ZipFile('out/base/base.apk'); z.getinfo('assets/runtime.payload'); z.getinfo('assets/runtime.sha256'); print('Base APK OK')"
+          sha256sum out/base/base.apk
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'ndk;29.0.14206865 build-tools;36.0.0'
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: ci/environment.yml
+          cache-environment: true
+          init-shell: bash
+
+      - name: Build the ARM64 renderer
+        shell: bash -el {0}
+        run: |
+          export GOW3_NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          export GOW3_BIONIC_HEADERS="$CONDA_PREFIX"
+          bash ci/setup-deps.sh "$CONDA_PREFIX"
+          bash tools/android/bionic/build_deps.sh
+          bash tools/android/bionic/build_gpu.sh
+
+      - name: Restore cached signing key
+        uses: actions/cache@v4
+        with:
+          path: .local-deps/android/arthur.keystore
+          key: arthur-apk-signing-v1
+      - name: Signing key from the APK_KEYSTORE_B64 secret (overrides the cached one)
+        env:
+          KEYSTORE_B64: ${{ secrets.APK_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p .local-deps/android
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > .local-deps/android/arthur.keystore
+            echo "Using the APK_KEYSTORE_B64 secret"
+          fi
+      - name: Create a signing key if none exists
+        run: |
+          set -euo pipefail
+          key=.local-deps/android/arthur.keystore
+          if [ ! -s "$key" ]; then
+            keytool -genkeypair -keystore "$key" -alias arthur -keyalg RSA -keysize 4096 \
+              -validity 10000 -storepass android -keypass android \
+              -dname "CN=GoW3 Daedalus fork (arthurnyappy)"
+            echo "::warning::New signing key created. Updates install over this build only while the key stays cached (or saved as the APK_KEYSTORE_B64 secret)."
+          fi
+
+      - name: Swap the renderer into the APK and sign it
+        run: |
+          set -euo pipefail
+          llvm="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          bt="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          mkdir -p out/arthur
+          python3 tools/android/bionic/swap_gpu_in_apk.py out/base/base.apk \
+            out/bionic/lib/libgow3gpu.so "$llvm" out/arthur/unsigned.apk
+          "$bt/zipalign" -P 16 -f 4 out/arthur/unsigned.apk out/arthur/aligned.apk
+          apk="out/arthur/God-of-War-III-3.0.0-Bionic-fixes-${GITHUB_SHA::7}.apk"
+          "$bt/apksigner" sign --ks .local-deps/android/arthur.keystore --ks-key-alias arthur \
+            --ks-pass pass:android --key-pass pass:android --out "$apk" out/arthur/aligned.apk
+          "$bt/apksigner" verify --verbose "$apk"
+          rm out/arthur/unsigned.apk out/arthur/aligned.apk
+          (cd out/arthur && sha256sum *.apk > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GoW3-3.0.0-fixes-APK
+          path: out/arthur/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-diagnostics
+          path: |
+            .local-deps/android/bionic-build/**/*.log
+            out/bionic/gpu/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
