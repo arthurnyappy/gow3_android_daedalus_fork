@@ -5,6 +5,9 @@
 
 #include <cstdlib>
 
+#include <algorithm>
+#include <atomic>
+#include <memory>
 #include <condition_variable>
 #include <deque>
 #include <coroutine>
@@ -104,6 +107,7 @@ public:
         std::scoped_lock lk{submit_mutex};
         mapped_queues[GfxQueueId].ccb_buffer_offset = 0;
         mapped_queues[GfxQueueId].dcb_buffer_offset = 0;
+        mapped_queues[GfxQueueId].overflow_reset = true;
         submit_done = true;
         submit_cv.notify_one();
     }
@@ -169,9 +173,18 @@ public:
     void ReserveCopyBufferSpace() {
         GpuQueue& gfx_queue = mapped_queues[GfxQueueId];
         std::scoped_lock lk(gfx_queue.m_access);
-        constexpr size_t GfxReservedSize = 2_MB >> 2;
-        gfx_queue.ccb_buffer.reserve(GfxReservedSize);
-        gfx_queue.dcb_buffer.reserve(GfxReservedSize);
+        // gow3: was a fixed 2 MiB per frame. Heavy scenes (the Scorpion fight with shadows on:
+        // 5,000+ draws per frame) went past it and stopped the game ("dcb copy buffer out of
+        // reserved space", exit code 23). The reserve is only address space until written,
+        // and what still does not fit goes to overflow chunks (CopyCmdBuffers).
+        // GOW3_CMD_COPY_MB: MiB per buffer, 2..256, default 16.
+        size_t mib = 16;
+        if (const char* env = std::getenv("GOW3_CMD_COPY_MB"); env && *env) {
+            mib = std::clamp<size_t>(std::strtoul(env, nullptr, 10), 2, 256);
+        }
+        const size_t reserved_dw = (mib << 20) >> 2;
+        gfx_queue.ccb_buffer.reserve(reserved_dw);
+        gfx_queue.dcb_buffer.reserve(reserved_dw);
     }
 
     inline ComputeProgram& GetCsRegs() {
@@ -248,6 +261,11 @@ private:
         std::atomic<u32> ccb_buffer_offset;
         std::vector<u32> dcb_buffer;
         std::vector<u32> ccb_buffer;
+        /// gow3: copies that did not fit in the reserved buffers of this frame. Each chunk is
+        /// its own allocation, so spans into it stay valid until the chunks are dropped; that
+        /// happens on the first copy after SubmitDone (by then the guest waited for GPU idle).
+        std::vector<std::unique_ptr<u32[]>> overflow_chunks;
+        std::atomic<bool> overflow_reset{false};
         std::queue<Task::Handle> submits{};
         ComputeProgram cs_state{};
     };

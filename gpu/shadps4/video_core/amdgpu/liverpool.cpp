@@ -1832,34 +1832,44 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
 
 Liverpool::CmdBuffer Liverpool::CopyCmdBuffers(std::span<const u32> dcb, std::span<const u32> ccb) {
     auto& queue = mapped_queues[GfxQueueId];
-    ASSERT_MSG(queue.dcb_buffer.capacity() >= queue.dcb_buffer_offset + dcb.size(),
-               "dcb copy buffer out of reserved space");
-    ASSERT_MSG(queue.ccb_buffer.capacity() >= queue.ccb_buffer_offset + ccb.size(),
-               "ccb copy buffer out of reserved space");
 
-    queue.dcb_buffer.resize(
-        std::max(queue.dcb_buffer.size(), queue.dcb_buffer_offset + dcb.size()));
-    queue.ccb_buffer.resize(
-        std::max(queue.ccb_buffer.size(), queue.ccb_buffer_offset + ccb.size()));
-
-    const u32 prev_dcb_buffer_offset = queue.dcb_buffer_offset;
-    const u32 prev_ccb_buffer_offset = queue.ccb_buffer_offset;
-    if (!dcb.empty()) {
-        std::memcpy(queue.dcb_buffer.data() + queue.dcb_buffer_offset, dcb.data(),
-                    dcb.size_bytes());
-        queue.dcb_buffer_offset += dcb.size();
-        dcb = std::span<const u32>{queue.dcb_buffer.begin() + prev_dcb_buffer_offset,
-                                   queue.dcb_buffer.begin() + queue.dcb_buffer_offset};
+    // gow3: the guest waited for GPU idle after SubmitDone before this submission, so nothing
+    // still reads the previous frame's overflow chunks.
+    if (queue.overflow_reset.exchange(false)) {
+        queue.overflow_chunks.clear();
     }
 
-    if (!ccb.empty()) {
-        std::memcpy(queue.ccb_buffer.data() + queue.ccb_buffer_offset, ccb.data(),
-                    ccb.size_bytes());
-        queue.ccb_buffer_offset += ccb.size();
-        ccb = std::span<const u32>{queue.ccb_buffer.begin() + prev_ccb_buffer_offset,
-                                   queue.ccb_buffer.begin() + queue.ccb_buffer_offset};
-    }
+    // gow3: was ASSERT_MSG(capacity >= offset + size, "... out of reserved space"), which
+    // stopped the game when a frame's command buffers outgrew the reserve. The reserved buffer
+    // must never reallocate (queued submissions hold spans into it), so a copy that does not
+    // fit goes to a separate chunk instead.
+    const auto copy = [&queue](std::vector<u32>& buffer, std::atomic<u32>& offset,
+                               std::span<const u32> src, const char* name) {
+        if (src.empty()) {
+            return src;
+        }
+        const u32 prev_offset = offset;
+        if (buffer.capacity() >= prev_offset + src.size()) {
+            buffer.resize(std::max<size_t>(buffer.size(), prev_offset + src.size()));
+            std::memcpy(buffer.data() + prev_offset, src.data(), src.size_bytes());
+            offset = prev_offset + static_cast<u32>(src.size());
+            return std::span<const u32>{buffer.data() + prev_offset, src.size()};
+        }
+        static std::atomic<u32> overflow_logs{0};
+        if (overflow_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_WARNING(Render, "gow3: {} copy buffer full ({} of {} dwords used, {} more); "
+                        "using an overflow chunk (raise GOW3_CMD_COPY_MB to avoid it)",
+                        name, prev_offset, buffer.capacity(), src.size());
+        }
+        auto chunk = std::make_unique<u32[]>(src.size());
+        std::memcpy(chunk.get(), src.data(), src.size_bytes());
+        const std::span<const u32> out{chunk.get(), src.size()};
+        queue.overflow_chunks.push_back(std::move(chunk));
+        return out;
+    };
 
+    dcb = copy(queue.dcb_buffer, queue.dcb_buffer_offset, dcb, "dcb");
+    ccb = copy(queue.ccb_buffer, queue.ccb_buffer_offset, ccb, "ccb");
     return std::make_pair(dcb, ccb);
 }
 

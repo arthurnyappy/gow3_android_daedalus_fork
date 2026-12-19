@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <thread>
 #include <unordered_map>
@@ -474,6 +475,9 @@ struct PipelineCache::WarmupPool {
         }
     }
     void Push(std::function<bool()> job) {
+        if (out_of_memory.load(std::memory_order_relaxed)) {
+            return;
+        }
         {
             std::scoped_lock lock{mutex};
             jobs.push_back(std::move(job));
@@ -511,6 +515,7 @@ struct PipelineCache::WarmupPool {
 
     std::atomic<u32> built{0};
     std::atomic<u32> failed{0};
+    std::atomic<bool> out_of_memory{false};
 
 private:
     void Run() {
@@ -527,6 +532,16 @@ private:
             bool ok = false;
             try {
                 ok = job();
+            } catch (const std::bad_alloc&) {
+                // gow3: out of memory. Building more pipelines only pushes the Vulkan driver
+                // into failing its own allocations (Turnip then crashed on a null pointer,
+                // exit 139). Drop the queued jobs; the game compiles what it needs on demand.
+                if (!out_of_memory.exchange(true)) {
+                    LOG_ERROR(Render_Vulkan, "gow3: warm-up out of memory; stopping the warm-up "
+                              "(pipelines are compiled on demand from now on)");
+                }
+                std::scoped_lock drop{mutex};
+                jobs.clear();
             } catch (const std::exception& e) {
                 LOG_ERROR(Render_Vulkan, "gow3: warm-up pipeline failed: {}", e.what());
             } catch (...) {
@@ -1071,10 +1086,17 @@ bool PipelineCache::StartBackgroundWarmUp() {
     auto& warm = *background;
     warm.started = std::chrono::steady_clock::now();
     warm.threads = WarmupThreadCount(std::max(1u, std::thread::hardware_concurrency()));
+    // gow3: GOW3_WARMUP_THREADS=1..6 caps the background warm-up (fewer threads hold fewer
+    // pipelines in flight at once, which lowers the peak memory on phones).
+    if (const char* env = std::getenv("GOW3_WARMUP_THREADS"); env && *env) {
+        warm.threads = std::clamp<u32>(u32(std::strtoul(env, nullptr, 10)), 1u, 6u);
+    }
     warm.pool = std::make_unique<WarmupPool>(warm.threads, true);
     // The first job reads the whole store; with one thread the builds queue behind it.
     warm.pool->Push([this, &warm] {
         const auto reader_started = std::chrono::steady_clock::now();
+        // gow3: also when the read throws (std::bad_alloc), or the warm-up never finishes.
+        SCOPE_EXIT { warm.reading = false; };
         auto& db = Storage::DataBase::Instance();
         warm.total = u32(db.CountBlobs(Storage::BlobType::PipelineKey));
         db.ForEachBlob(
@@ -1238,6 +1260,15 @@ void PipelineCache::PumpWarmUp() {
     ++warm.batches;
     const u32 done = warm.done + warm.pool->failed;
     Gow3Overlay::SetBackgroundLoading(done, std::max(warm.total.load(), done));
+
+    if (warm.pool->out_of_memory.load(std::memory_order_relaxed)) {
+        // gow3: the pool hit std::bad_alloc. Stop the reader and drop what it already read.
+        warm.stopping = true;
+        for (auto& entry : warm.read.Take(~size_t{0})) {
+            static_cast<void>(entry);
+            warm.done.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
 
     static const std::array<Shader::RuntimeInfo, MaxShaderStages> no_runtime_infos{};
     for (auto& entry : warm.read.Take(32)) {
