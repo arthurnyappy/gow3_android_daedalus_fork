@@ -20,7 +20,8 @@ on:
         default: ''
 
 permissions:
-  contents: read
+  # write: the APK is also published as the release v3.0.0-fixes (direct download link).
+  contents: write
 
 concurrency:
   group: arthur-fix-apk-${{ github.ref }}
@@ -124,6 +125,24 @@ jobs:
           name: GoW3-3.0.0-fixes-APK
           path: out/arthur/
           if-no-files-found: error
+      - name: Publish the APK as the release v3.0.0-fixes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=v3.0.0-fixes
+          notes="Official 3.0.0 APK with the fixed renderer (exit 23 dcb copy buffer, warm-up std::bad_alloc / exit 139). Built from ${GITHUB_SHA::7}. Signed with this fork's own key: uninstall the official APK first."
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # A new build replaces the old APK in the same release.
+            for old in $(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name'); do
+              gh release delete-asset "$tag" "$old" --repo "$GITHUB_REPOSITORY" --yes
+            done
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --notes "$notes"
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "GoW3 3.0.0 + fixes" --notes "$notes"
+          fi
+          gh release upload "$tag" out/arthur/*.apk out/arthur/SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
