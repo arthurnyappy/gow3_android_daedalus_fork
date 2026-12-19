@@ -8,6 +8,10 @@ name: GoW3 3.0.0 + fixes (Arthur)
 # or a direct download URL given when starting the run.
 
 on:
+  # A push to v3-fixes builds too: GitHub shows the Run workflow button only for workflows
+  # on the default branch.
+  push:
+    branches: [v3-fixes]
   workflow_dispatch:
     inputs:
       base_apk_url:
