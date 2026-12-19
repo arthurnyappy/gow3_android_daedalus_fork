@@ -10,6 +10,10 @@
 #include "gow3_copy.h"
 #include "gow3_toggles.h"
 #include <cstdio>
+#include <atomic>
+#include <iterator>
+#include <string>
+#include <fmt/format.h>
 #include <boost/preprocessor/stringize.hpp>
 
 #include "common/assert.h"
@@ -84,6 +88,78 @@ static std::span<const u32> NextPacket(std::span<const u32> span, size_t offset)
     ++ub2_packet_progress;
 #endif
     return span.subspan(offset);
+}
+
+/// gow3: a type-2 packet, or a type-3 packet whose body fits in what is left.
+static bool Gow3PlausiblePacket(std::span<const u32> span) {
+    const auto* header = reinterpret_cast<const PM4Header*>(span.data());
+    if (header->type == 2) {
+        return true;
+    }
+    return header->type == 3 && header->type3.NumWords() + 1 <= span.size();
+}
+
+/// gow3: a dword that is not a type-2/3 packet header (seen as "Unimplemented PM4 type 0, base
+/// reg: 519, size: 1" in a heavy scene). The game does not build type-0/1 packets, so the stream
+/// went out of step there. Instead of stopping the game (exit 23), log the place and skip to the
+/// next dword that reads as a packet header. GOW3_PM4_RESYNC=0 restores the stop.
+static std::span<const u32> Gow3ResyncPm4(std::span<const u32> dcb, uintptr_t base_addr,
+                                          const u32* prev_packet, int depth) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("GOW3_PM4_RESYNC");
+        return !(env && env[0] == '0');
+    }();
+    const auto* header = reinterpret_cast<const PM4Header*>(dcb.data());
+    if (!enabled) {
+        UNREACHABLE_MSG("Wrong PM4 type {} (raw {:#010x})", static_cast<u32>(header->type),
+                        dcb.front());
+    }
+    const auto* at = dcb.data();
+    const size_t offset = (reinterpret_cast<uintptr_t>(at) - base_addr) / sizeof(u32);
+    std::span<const u32> next = dcb;
+    size_t skipped = 0;
+    do {
+        next = next.subspan(1);
+        ++skipped;
+    } while (!next.empty() && !Gow3PlausiblePacket(next));
+
+    static std::atomic<u32> events{0};
+    const u32 event = events.fetch_add(1, std::memory_order_relaxed);
+    if (event < 16) {
+        std::string around;
+        const size_t before = std::min<size_t>(offset, 8);
+        const size_t after = std::min<size_t>(dcb.size(), 8);
+        for (size_t i = 0; i < before + after; ++i) {
+            fmt::format_to(std::back_inserter(around), "{}{:08x}", i == before ? " [" : " ",
+                           (at - before)[i]);
+            if (i == before) {
+                around += ']';
+            }
+        }
+        u32 prev_raw = 0;
+        u32 prev_type = 0, prev_opcode = 0, prev_words = 0;
+        if (prev_packet) {
+            const auto* prev = reinterpret_cast<const PM4Header*>(prev_packet);
+            prev_raw = *prev_packet;
+            prev_type = prev->type;
+            if (prev_type == 3) {
+                prev_opcode = static_cast<u32>(prev->type3.opcode.Value());
+                prev_words = prev->type3.NumWords();
+            }
+        }
+        LOG_ERROR(Render,
+                  "gow3: PM4 stream out of step (event {}): type {} raw {:#010x} at dword {} of "
+                  "{}, nested depth {}; previous packet raw {:#010x} type {} opcode {:#x} body {} "
+                  "dwords (at dword {}); skipped {} dwords to the next header; dwords:{}",
+                  event + 1, static_cast<u32>(header->type), dcb.front(), offset,
+                  offset + dcb.size(), depth, prev_raw, prev_type, prev_opcode, prev_words,
+                  prev_packet ? (reinterpret_cast<uintptr_t>(prev_packet) - base_addr) / 4 : 0,
+                  skipped, around);
+    }
+#ifdef __ANDROID__
+    ++ub2_packet_progress;
+#endif
+    return next;
 }
 
 static bool ShouldSkipCondExec(const PM4CmdCondExec& packet) {
@@ -876,20 +952,22 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     }
 
     const auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
+    const u32* prev_packet = nullptr;
+    const u32* this_packet = nullptr;
     while (!dcb.empty()) {
         if (num_commands.load(std::memory_order_acquire)) ProcessCommands();
 
+        prev_packet = this_packet;
+        this_packet = dcb.data();
         const auto* header = reinterpret_cast<const PM4Header*>(dcb.data());
         const u32 type = header->type;
 
         switch (type) {
         default:
-            UNREACHABLE_MSG("Wrong PM4 type {}", type);
-            break;
         case 0:
-            UNREACHABLE_MSG("Unimplemented PM4 type 0, base reg: {}, size: {}",
-                            header->type0.base.Value(), header->type0.NumWords());
-            break;
+            // gow3: was UNREACHABLE_MSG ("Wrong PM4 type" / "Unimplemented PM4 type 0").
+            dcb = Gow3ResyncPm4(dcb, base_addr, prev_packet, dcb_depth);
+            continue;
         case 2:
             // Type-2 packet are used for padding purposes
             dcb = NextPacket(dcb, 1);

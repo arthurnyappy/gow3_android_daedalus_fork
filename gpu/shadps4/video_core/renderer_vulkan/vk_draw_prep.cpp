@@ -36,7 +36,11 @@ void ForEachPacket(std::span<const u32> commands, Func&& func) {
             continue;
         }
         if (header->type != 3) {
-            return;
+            // gow3: the command processor skips a dword that is no packet header to the next
+            // one that is (Gow3ResyncPm4 in liverpool.cpp); walk the same way so both count the
+            // same draws.
+            ++at;
+            continue;
         }
         const size_t words = header->type3.NumWords() + 1;
         if (at + words > commands.size()) {
